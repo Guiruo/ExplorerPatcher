@@ -149,6 +149,7 @@ DWORD dwMMOldTaskbarAl = 0b110;
 DWORD dwTaskbarSmallIcons = FALSE;
 DWORD dwShowTaskViewButton = FALSE;
 DWORD dwSearchboxTaskbarMode = FALSE;
+BOOL bSearchboxTaskbarModeIsNew = FALSE; // Raw mode is 4/5/6 (WinUI 3 Search)
 DWORD dwTaskbarDa = FALSE;
 DWORD bDisableSpotlightIcon = FALSE;
 DWORD dwSpotlightDesktopMenuMask = 0;
@@ -5036,12 +5037,114 @@ INT64 PeopleButton_SubclassProc(
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 }
 
+// The Windows 10 taskbar search box/button activates the legacy
+// search pane through an immersive launcher COM interface
+// (CTraySearchControl::_ShowPane / CSearchButton::_ToggleFlyout call
+// its Show method with a "StartMode=...&QuerySource=TaskBarSearchBox"
+// HSTRING; it does not go through ShellExecute). When the new WinUI 3
+// Search modes (4/5) are in use, intercept the click/focus on the
+// search control instead and synthesize Win+S, which is the system
+// entry point that opens the new Search.
+static void OpenNewSearchWithWinS()
+{
+    static ULONGLONG ullLastOpen = 0;
+    ULONGLONG ullNow = GetTickCount64();
+    if (ullNow - ullLastOpen < 700)
+        return; // Debounce click + focus + button-up for one gesture
+    ullLastOpen = ullNow;
+
+    INPUT inputs[4];
+    ZeroMemory(inputs, sizeof(inputs));
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_LWIN;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].ki.wVk = 'S';
+    inputs[2].type = INPUT_KEYBOARD;
+    inputs[2].ki.wVk = 'S';
+    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].type = INPUT_KEYBOARD;
+    inputs[3].ki.wVk = VK_LWIN;
+    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(ARRAYSIZE(inputs), inputs, sizeof(INPUT));
+}
+
+static LRESULT CALLBACK SearchBoxSubclassProc(
+    HWND hWnd,
+    UINT uMsg,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR uIdSubclass,
+    DWORD_PTR dwRefData
+);
+
+static BOOL CALLBACK SearchBoxEnumChildProc(HWND hWnd, LPARAM lParam)
+{
+    SetWindowSubclass(hWnd, SearchBoxSubclassProc, (UINT_PTR)SearchBoxSubclassProc, 0);
+    return TRUE;
+}
+
+static void InstallSearchBoxSubclass(HWND hWnd, BOOL bIsSearchControl)
+{
+    if (!hWnd)
+        return;
+    SetWindowSubclass(hWnd, SearchBoxSubclassProc, (UINT_PTR)SearchBoxSubclassProc, bIsSearchControl ? 1 : 0);
+    if (bIsSearchControl)
+        EnumChildWindows(hWnd, SearchBoxEnumChildProc, 0);
+}
+
+static LRESULT CALLBACK SearchBoxSubclassProc(
+    HWND hWnd,
+    UINT uMsg,
+    WPARAM wParam,
+    LPARAM lParam,
+    UINT_PTR uIdSubclass,
+    DWORD_PTR dwRefData
+)
+{
+    if (uMsg == WM_NCDESTROY)
+    {
+        RemoveWindowSubclass(hWnd, SearchBoxSubclassProc, (UINT_PTR)SearchBoxSubclassProc);
+    }
+    else if (dwRefData && (uMsg == WM_PARENTNOTIFY || uMsg == WM_SHOWWINDOW))
+    {
+        // Children (Static/Button/ToolbarWindow32) may be created
+        // after the search control itself; subclass them as they appear.
+        EnumChildWindows(hWnd, SearchBoxEnumChildProc, 0);
+    }
+
+    if (bSearchboxTaskbarModeIsNew && bOldTaskbar)
+    {
+        switch (uMsg)
+        {
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
+        case WM_SETFOCUS:
+            OpenNewSearchWithWinS();
+            return 0; // Swallow so the legacy pane never opens
+        case WM_LBUTTONUP:
+            return 0; // Swallow the matching up (button OnClick fires here)
+        case WM_KEYDOWN:
+            if (wParam == VK_RETURN)
+            {
+                OpenNewSearchWithWinS();
+                return 0;
+            }
+            break;
+        }
+    }
+    return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
 static BOOL(*SetChildWindowNoActivateFunc)(HWND);
 BOOL explorer_SetChildWindowNoActivateHook(HWND hWnd)
 {
     TCHAR className[100];
     ZeroMemory(className, 100);
     GetClassNameW(hWnd, className, 100);
+    if (!wcscmp(className, L"TrayDummySearchControl"))
+    {
+        InstallSearchBoxSubclass(hWnd, TRUE);
+    }
     if (!wcscmp(className, L"ControlCenterButton"))
     {
         if (bOldTaskbar < 2)
@@ -5083,7 +5186,11 @@ BOOL explorer_SetChildWindowNoActivateHook(HWND hWnd)
             }
             if (wszComponentName)
             {
-                if (!wcscmp(wszComponentName, L"CortanaButton"))
+                if (!wcscmp(wszComponentName, L"SearchButton"))
+                {
+                    InstallSearchBoxSubclass(hWnd, FALSE);
+                }
+                else if (!wcscmp(wszComponentName, L"CortanaButton"))
                 {
                     if (bOldTaskbar < 2)
                     {
@@ -6987,7 +7094,14 @@ static void NormalizeSearchboxTaskbarModeResult(LPCWSTR lpValueName, LPDWORD pdw
         return;
     if (pdwType && *pdwType != REG_DWORD)
         return;
-    *(DWORD*)pvData = NormalizeSearchboxTaskbarMode(*(DWORD*)pvData);
+    DWORD dwRawMode = *(DWORD*)pvData;
+    if (dwRawMode >= 4 && dwRawMode <= 6)
+        bSearchboxTaskbarModeIsNew = TRUE;
+    else if (dwRawMode >= 1 && dwRawMode <= 3)
+        bSearchboxTaskbarModeIsNew = FALSE;
+    // dwRawMode == 0 (hidden) exists in both generations; keep the
+    // previously seen generation.
+    *(DWORD*)pvData = NormalizeSearchboxTaskbarMode(dwRawMode);
 }
 
 void UpdateSearchBox()
@@ -7159,6 +7273,10 @@ void WINAPI Explorer_RefreshUI(int src)
                 &dwTemp,
                 &dwSize
             );
+            if (dwTemp >= 4 && dwTemp <= 6)
+                bSearchboxTaskbarModeIsNew = TRUE;
+            else if (dwTemp >= 1 && dwTemp <= 3)
+                bSearchboxTaskbarModeIsNew = FALSE;
             dwTemp = NormalizeSearchboxTaskbarMode(dwTemp);
             if (dwTemp != dwSearchboxTaskbarMode)
             {
@@ -9171,7 +9289,12 @@ int patched_GetSystemMetrics(int nIndex)
 HWND Windows11v22H2_explorer_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName, DWORD dwStyle, int X, int Y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam)
 {
     if ((*((WORD*)&(lpClassName)+1)) && !wcscmp(lpClassName, L"Shell_TrayWnd")) dwStyle |= WS_CLIPCHILDREN;
-    return CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    HWND hWnd = CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (hWnd && lpClassName && HIWORD(lpClassName) && !wcscmp(lpClassName, L"TrayDummySearchControl"))
+    {
+        InstallSearchBoxSubclass(hWnd, TRUE);
+    }
+    return hWnd;
 }
 #pragma endregion
 
@@ -10912,6 +11035,45 @@ static LSTATUS ep_taskbar_SHRegGetValueW(
     return lRes;
 }
 
+// Subclass the search control (and its children) as soon as the
+// taskbar DLL creates them, so clicks can be redirected to the new
+// WinUI 3 Search; see SearchBoxSubclassProc.
+static HWND ep_taskbar_CreateWindowExW(
+    DWORD dwExStyle,
+    LPCWSTR lpClassName,
+    LPCWSTR lpWindowName,
+    DWORD dwStyle,
+    int X,
+    int Y,
+    int nWidth,
+    int nHeight,
+    HWND hWndParent,
+    HMENU hMenu,
+    HINSTANCE hInstance,
+    LPVOID lpParam
+)
+{
+    HWND hWnd = CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+    if (hWnd && lpClassName && HIWORD(lpClassName))
+    {
+        if (!wcscmp(lpClassName, L"TrayDummySearchControl"))
+        {
+            InstallSearchBoxSubclass(hWnd, TRUE);
+        }
+        else if (hWndParent)
+        {
+            WCHAR wszParentClass[100];
+            ZeroMemory(wszParentClass, sizeof(wszParentClass));
+            if (GetClassNameW(hWndParent, wszParentClass, ARRAYSIZE(wszParentClass))
+                && !wcscmp(wszParentClass, L"TrayDummySearchControl"))
+            {
+                InstallSearchBoxSubclass(hWnd, FALSE);
+            }
+        }
+    }
+    return hWnd;
+}
+
 HMODULE PrepareAlternateTaskbarImplementation(symbols_addr* symbols_PTRS, BOOL* pbTaskbarLoadSuccess)
 {
     *pbTaskbarLoadSuccess = FALSE;
@@ -10959,6 +11121,7 @@ HMODULE PrepareAlternateTaskbarImplementation(symbols_addr* symbols_PTRS, BOOL* 
     VnPatchIAT(hMyTaskbar, "ADVAPI32.dll", "RegQueryValueExW", ep_taskbar_RegQueryValueExW);
     VnPatchIAT(hMyTaskbar, "SHLWAPI.dll", "SHGetValueW", ep_taskbar_SHGetValueW);
     VnPatchIAT(hMyTaskbar, "SHLWAPI.dll", "SHRegGetValueW", ep_taskbar_SHRegGetValueW);
+    VnPatchIAT(hMyTaskbar, "USER32.dll", "CreateWindowExW", ep_taskbar_CreateWindowExW);
 
     typedef DWORD (WINAPI *GetVersion_t)();
     GetVersion_t GetVersion = (GetVersion_t)GetProcAddress(hMyTaskbar, "GetVersion");
