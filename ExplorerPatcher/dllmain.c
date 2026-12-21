@@ -9290,10 +9290,12 @@ HWND Windows11v22H2_explorer_CreateWindowExW(DWORD dwExStyle, LPCWSTR lpClassNam
 {
     if ((*((WORD*)&(lpClassName)+1)) && !wcscmp(lpClassName, L"Shell_TrayWnd")) dwStyle |= WS_CLIPCHILDREN;
     HWND hWnd = CreateWindowExW(dwExStyle, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, hInstance, lpParam);
+#if WITH_MAIN_PATCHER
     if (hWnd && lpClassName && HIWORD(lpClassName) && !wcscmp(lpClassName, L"TrayDummySearchControl"))
     {
         InstallSearchBoxSubclass(hWnd, TRUE);
     }
+#endif
     return hWnd;
 }
 #pragma endregion
