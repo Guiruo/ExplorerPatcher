@@ -588,6 +588,10 @@ void LaunchNetworkTargets(DWORD dwTarget)
 #if WITH_MAIN_PATCHER
 HWND hWndServiceWindow = NULL;
 
+// Defined with the search box code below; installed on this thread
+// so its message loop receives the WinEvents.
+static void InstallNewSearchPositionHook();
+
 void FixUpCenteredTaskbar()
 {
     HWND hwndPrimaryTray = FindWindowW(L"Shell_TrayWnd", NULL);
@@ -691,6 +695,7 @@ DWORD EP_ServiceWindowThread(DWORD unused)
     );
     if (hWndServiceWindow)
     {
+        InstallNewSearchPositionHook();
         if (IsSpotlightEnabled() && dwSpotlightUpdateSchedule) SetTimer(hWndServiceWindow, 100, dwSpotlightUpdateSchedule * 1000, NULL);
         if (bClockFlyoutOnWinC)
         {
@@ -5133,6 +5138,241 @@ static LRESULT CALLBACK SearchBoxSubclassProc(
         }
     }
     return DefSubclassProc(hWnd, uMsg, wParam, lParam);
+}
+
+// The new WinUI 3 Search panel (hosted by ShellHost.exe, component
+// "SystemComposerControl") always pops up at the bottom center of the
+// screen; unlike the legacy Search it does not yet follow the taskbar
+// alignment (TaskbarAl in Settings: 0 = left, 1 = center). When the
+// user selected left alignment, move the panel to the bottom left,
+// above the taskbar, mirroring the legacy Search. Center alignment
+// keeps the native position untouched.
+static HWND hNewSearchPanelWnd = NULL;
+static DWORD dwNewSearchPanelPid = 0;
+static BOOL bRepositioningNewSearch = FALSE;
+
+static DWORD GetTaskbarAlignment()
+{
+    // Read fresh so changing alignment in Settings takes effect
+    // without restarting Explorer.
+    DWORD dwVal = 1, dwSize = sizeof(DWORD);
+    if (RegGetValueW(
+        HKEY_CURRENT_USER,
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+        L"TaskbarAl",
+        RRF_RT_DWORD,
+        NULL,
+        &dwVal,
+        &dwSize
+    ) == ERROR_SUCCESS)
+    {
+        return dwVal;
+    }
+    return InterlockedAdd(&dwTaskbarAl, 0);
+}
+
+static UINT GetWindowDpiOrDefault(HWND hWnd)
+{
+    UINT dpiX = 96, dpiY = 96;
+    HMONITOR hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    if (hMonitor && SUCCEEDED(GetDpiForMonitor(hMonitor, MDT_DEFAULT, &dpiX, &dpiY)) && dpiX)
+    {
+        return dpiX;
+    }
+    return 96;
+}
+
+// Conservative identification: ShellHost.exe also hosts other shell
+// surfaces (quick settings, notifications, calendar), which are
+// anchored to the right side. The Search panel natively appears at
+// the bottom center, so require that before tracking a window; once
+// tracked, keep correcting it through the opening animation.
+static BOOL IsNewSearchPanelWindow(HWND hWnd, BOOL bAlreadyTracked)
+{
+    if (!hWnd || !IsWindowVisible(hWnd))
+        return FALSE;
+    if (GetAncestor(hWnd, GA_ROOT) != hWnd)
+        return FALSE;
+
+    WCHAR szClassName[64];
+    if (!GetClassNameW(hWnd, szClassName, ARRAYSIZE(szClassName)))
+        return FALSE;
+    if (wcscmp(szClassName, L"WinUIDesktopWin32WindowClass") &&
+        wcscmp(szClassName, L"Windows.UI.Core.CoreWindow"))
+        return FALSE;
+
+    RECT rc;
+    if (!GetWindowRect(hWnd, &rc))
+        return FALSE;
+    UINT dpi = GetWindowDpiOrDefault(hWnd);
+    int cx = rc.right - rc.left;
+    int cy = rc.bottom - rc.top;
+    if (cx < MulDiv(400, dpi, 96) || cx > MulDiv(1000, dpi, 96) ||
+        cy < MulDiv(300, dpi, 96) || cy > MulDiv(1200, dpi, 96))
+        return FALSE;
+
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    HMONITOR hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    if (!hMonitor || !GetMonitorInfoW(hMonitor, &mi))
+        return FALSE;
+
+    // Panel sits at the bottom of the work area (above the taskbar).
+    if (rc.bottom < mi.rcWork.bottom - MulDiv(120, dpi, 96) ||
+        rc.bottom > mi.rcMonitor.bottom)
+        return FALSE;
+
+    if (!bAlreadyTracked)
+    {
+        // Native position is bottom center; right-anchored ShellHost
+        // surfaces (quick settings etc.) fall outside the middle
+        // third and are never tracked.
+        int centerX = rc.left + cx / 2;
+        int workWidth = mi.rcWork.right - mi.rcWork.left;
+        if (centerX < mi.rcWork.left + workWidth / 3 ||
+            centerX > mi.rcWork.left + workWidth * 2 / 3)
+            return FALSE;
+    }
+
+    DWORD dwPid = 0;
+    GetWindowThreadProcessId(hWnd, &dwPid);
+    if (!dwPid || dwPid == GetCurrentProcessId())
+        return FALSE;
+    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, dwPid);
+    if (!hProcess)
+        return FALSE;
+    WCHAR szPath[MAX_PATH];
+    DWORD cchPath = ARRAYSIZE(szPath);
+    BOOL bOk = QueryFullProcessImageNameW(hProcess, 0, szPath, &cchPath);
+    CloseHandle(hProcess);
+    if (!bOk)
+        return FALSE;
+    LPCWSTR pszName = wcsrchr(szPath, L'\\');
+    pszName = pszName ? pszName + 1 : szPath;
+    return !_wcsicmp(pszName, L"ShellHost.exe");
+}
+
+static void RepositionNewSearchPanel(HWND hWnd)
+{
+    if (bRepositioningNewSearch || !bSearchboxTaskbarModeIsNew)
+        return;
+    if (GetTaskbarAlignment() != 0)
+        return; // Center alignment: keep the native position
+
+    RECT rc;
+    if (!GetWindowRect(hWnd, &rc))
+        return;
+    MONITORINFO mi;
+    ZeroMemory(&mi, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    HMONITOR hMonitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    if (!hMonitor || !GetMonitorInfoW(hMonitor, &mi))
+        return;
+
+    int margin = MulDiv(12, GetWindowDpiOrDefault(hWnd), 96);
+    int x = mi.rcWork.left + margin;
+    int y = mi.rcWork.bottom - (rc.bottom - rc.top) - margin;
+    if (rc.left - x <= 2 && x - rc.left <= 2 &&
+        rc.top - y <= 2 && y - rc.top <= 2)
+        return;
+
+    bRepositioningNewSearch = TRUE;
+    SetWindowPos(
+        hWnd,
+        NULL,
+        x,
+        y,
+        0,
+        0,
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
+    );
+    bRepositioningNewSearch = FALSE;
+}
+
+static void CALLBACK NewSearchWinEventProc(
+    HWINEVENTHOOK hWinEventHook,
+    DWORD event,
+    HWND hWnd,
+    LONG idObject,
+    LONG idChild,
+    DWORD dwEventThread,
+    DWORD dwmsEventTime
+)
+{
+    if (!hWnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF)
+        return;
+
+    if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_DESTROY)
+    {
+        if (hWnd == hNewSearchPanelWnd)
+        {
+            hNewSearchPanelWnd = NULL;
+            dwNewSearchPanelPid = 0;
+        }
+        return;
+    }
+    if (event != EVENT_OBJECT_SHOW &&
+        event != EVENT_SYSTEM_FOREGROUND &&
+        event != EVENT_OBJECT_LOCATIONCHANGE)
+        return;
+    if (!bSearchboxTaskbarModeIsNew || bRepositioningNewSearch)
+        return;
+
+    BOOL bAlreadyTracked = (hWnd == hNewSearchPanelWnd);
+    if (!bAlreadyTracked && event == EVENT_OBJECT_LOCATIONCHANGE)
+    {
+        // Location changes fire constantly system-wide; only scan
+        // for a not-yet-tracked panel at a throttled rate. Show and
+        // foreground events are the primary identification points.
+        static ULONGLONG ullLastScan = 0;
+        ULONGLONG ullNow = GetTickCount64();
+        if (ullNow - ullLastScan < 50)
+            return;
+        ullLastScan = ullNow;
+    }
+
+    if (!IsNewSearchPanelWindow(hWnd, bAlreadyTracked))
+    {
+        if (bAlreadyTracked && !IsWindowVisible(hWnd))
+        {
+            hNewSearchPanelWnd = NULL;
+            dwNewSearchPanelPid = 0;
+        }
+        return;
+    }
+
+    hNewSearchPanelWnd = hWnd;
+    GetWindowThreadProcessId(hWnd, &dwNewSearchPanelPid);
+    RepositionNewSearchPanel(hWnd);
+}
+
+// Called once from EP_ServiceWindowThread, whose message loop
+// delivers the out-of-context WinEvents.
+static void InstallNewSearchPositionHook()
+{
+    static BOOL bInstalled = FALSE;
+    if (bInstalled)
+        return;
+    bInstalled = TRUE;
+    SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        NULL,
+        NewSearchWinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
+    SetWinEventHook(
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        NULL,
+        NewSearchWinEventProc,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+    );
 }
 
 static BOOL(*SetChildWindowNoActivateFunc)(HWND);
