@@ -263,21 +263,57 @@ LSTATUS GUI_Internal_RegSetValueExW(
             }
         }
         if (lpValueName && !wcscmp(lpValueName, L"SearchboxTaskbarMode")
-            && GUI_bSearchboxTaskbarModeIsNew
             && dwType == REG_DWORD && lpData && cbData == sizeof(DWORD))
         {
+            // Decide the generation from the value currently in the
+            // registry, not from a cached flag: the query that sets
+            // the flag may not have run (or may have seen "hidden",
+            // which exists in both generations).
+            BOOL bIsNew = GUI_bSearchboxTaskbarModeIsNew;
+            DWORD dwRawMode = 0, dwRawSize = sizeof(DWORD), dwRawType = 0;
+            if (hKey && RegQueryValueExW(hKey, lpValueName, NULL, &dwRawType, (LPBYTE)&dwRawMode, &dwRawSize) == ERROR_SUCCESS
+                && dwRawType == REG_DWORD && dwRawSize == sizeof(DWORD))
+            {
+                if (dwRawMode >= GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON && dwRawMode <= 6)
+                {
+                    bIsNew = TRUE;
+                }
+                else if (dwRawMode >= 1 && dwRawMode <= 3)
+                {
+                    bIsNew = FALSE;
+                }
+                else if (!bIsNew && global_rovi.dwBuildNumber >= 26300)
+                {
+                    // Hidden (0) in both generations and nothing seen
+                    // yet this session: 26H2 builds ship the WinUI 3
+                    // Search with the renumbered modes.
+                    bIsNew = TRUE;
+                }
+            }
+            GUI_bSearchboxTaskbarModeIsNew = bIsNew;
+
             // Write the new-generation value so the Settings app and
             // Explorer keep agreeing on the selected mode.
             DWORD dwMode = *(const DWORD*)lpData;
-            if (dwMode == 1)
+            if (bIsNew && dwMode == 1)
             {
                 dwMode = GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON;
             }
-            else if (dwMode == 2)
+            else if (bIsNew && dwMode == 2)
             {
                 dwMode = GUI_SEARCHBOX_TASKBAR_MODE_NEW_BOX;
             }
-            return RegSetValueExW(hKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
+            LSTATUS lRes = RegSetValueExW(hKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
+            if (lRes == ERROR_SUCCESS)
+            {
+                // The taskbar (stock or ep_taskbar) only re-reads this
+                // mode on a TraySettings setting-change broadcast, like
+                // the one the Settings app sends; writing the registry
+                // alone leaves the taskbar unchanged.
+                SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
+                    SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1000, NULL);
+            }
+            return lRes;
         }
         return RegSetValueExW(hKey, lpValueName, 0, dwType, lpData, cbData);
     }
