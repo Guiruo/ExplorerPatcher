@@ -6955,6 +6955,41 @@ void Explorer_RefreshClock(int unused)
 
 void* TrayUI__UpdatePearlSizeFunc;
 
+// The WinUI 3 Search in newer Windows 11 builds renumbered
+// SearchboxTaskbarMode: 4 = search icon only, 5 = search icon and
+// label (there is no separate search box option anymore; old values
+// were 1 = icon, 2 = box, 3 = icon and label; 0 = hidden in both).
+// The Windows 10 taskbar implementations only understand the old
+// values, so normalize new modes to their old equivalents for display
+// purposes. The registry value itself is never rewritten, so the
+// Settings app keeps showing the new mode.
+static DWORD NormalizeSearchboxTaskbarMode(DWORD dwMode)
+{
+    switch (dwMode)
+    {
+    case 4:
+        return 1; // New search icon only -> old search icon
+    case 3:
+    case 5:
+        return 2; // Icon and label -> old search box
+    case 6:
+        return 2; // Defensive: unknown future mode, treat like icon and label
+    default:
+        return dwMode;
+    }
+}
+
+static void NormalizeSearchboxTaskbarModeResult(LPCWSTR lpValueName, LPDWORD pdwType, PVOID pvData, LPDWORD pcbData)
+{
+    if (!lpValueName || lstrcmpiW(lpValueName, L"SearchboxTaskbarMode"))
+        return;
+    if (!pvData || !pcbData || *pcbData < sizeof(DWORD))
+        return;
+    if (pdwType && *pdwType != REG_DWORD)
+        return;
+    *(DWORD*)pvData = NormalizeSearchboxTaskbarMode(*(DWORD*)pvData);
+}
+
 void UpdateSearchBox()
 {
 #if defined(_M_X64)
@@ -7124,6 +7159,7 @@ void WINAPI Explorer_RefreshUI(int src)
                 &dwTemp,
                 &dwSize
             );
+            dwTemp = NormalizeSearchboxTaskbarMode(dwTemp);
             if (dwTemp != dwSearchboxTaskbarMode)
             {
                 dwSearchboxTaskbarMode = dwTemp;
@@ -8652,7 +8688,12 @@ LSTATUS explorer_SHGetValueW(HKEY hkey, LPCWSTR pszSubKey, LPCWSTR pszValue, DWO
         pszSubKey = L"StuckRectsLegacy";
     }
 
-    return SHGetValueW(hkey, pszSubKey, pszValue, pdwType, pvData, pcbData);
+    LSTATUS lRes = SHGetValueW(hkey, pszSubKey, pszValue, pdwType, pvData, pcbData);
+    if (lRes == ERROR_SUCCESS && bOldTaskbar)
+    {
+        NormalizeSearchboxTaskbarModeResult(pszValue, pdwType, pvData, pcbData);
+    }
+    return lRes;
 }
 
 IStream* explorer_OpenRegStream(HKEY hkey, PCWSTR pszSubkey, PCWSTR pszValue, DWORD grfMode)
@@ -8735,15 +8776,12 @@ LSTATUS explorer_RegGetValueW(
         lRes = RegGetValueW(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
     }
 
-    /*if (IsWindows11() && !lstrcmpW(lpValue, L"SearchboxTaskbarMode"))
+    if (lRes == ERROR_SUCCESS && bOldTaskbar)
     {
-        if (*(DWORD*)pvData)
-        {
-            *(DWORD*)pvData = 1;
-        }
-
-        lRes = ERROR_SUCCESS;
-    }*/
+        // Let the Windows 10 taskbar code see old SearchboxTaskbarMode
+        // values (0/1/2) even when the new Search wrote 4/5/6.
+        NormalizeSearchboxTaskbarModeResult(lpValue, pdwType, pvData, pcbData);
+    }
 
     return lRes;
 }
@@ -10800,6 +10838,80 @@ EP_TASKBAR_FEATURES GetEPTaskbarFeatures()
     return eptf;
 }
 
+// The alternate taskbar implementation (ep_taskbar.*.dll) only
+// understands old SearchboxTaskbarMode values (0/1/2). Translate the
+// new WinUI 3 Search values (4/5) in its registry reads; the actual
+// registry value is left untouched.
+static LSTATUS ep_taskbar_RegGetValueW(
+    HKEY    hkey,
+    LPCWSTR lpSubKey,
+    LPCWSTR lpValue,
+    DWORD   dwFlags,
+    LPDWORD pdwType,
+    PVOID   pvData,
+    LPDWORD pcbData
+)
+{
+    LSTATUS lRes = RegGetValueW(hkey, lpSubKey, lpValue, dwFlags, pdwType, pvData, pcbData);
+    if (lRes == ERROR_SUCCESS)
+    {
+        NormalizeSearchboxTaskbarModeResult(lpValue, pdwType, pvData, pcbData);
+    }
+    return lRes;
+}
+
+static LSTATUS ep_taskbar_RegQueryValueExW(
+    HKEY    hKey,
+    LPCWSTR lpValueName,
+    LPDWORD lpReserved,
+    LPDWORD lpType,
+    LPBYTE  lpData,
+    LPDWORD lpcbData
+)
+{
+    LSTATUS lRes = RegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+    if (lRes == ERROR_SUCCESS)
+    {
+        NormalizeSearchboxTaskbarModeResult(lpValueName, lpType, lpData, lpcbData);
+    }
+    return lRes;
+}
+
+static LSTATUS ep_taskbar_SHGetValueW(
+    HKEY    hkey,
+    LPCWSTR pszSubKey,
+    LPCWSTR pszValue,
+    DWORD*  pdwType,
+    void*   pvData,
+    DWORD*  pcbData
+)
+{
+    LSTATUS lRes = SHGetValueW(hkey, pszSubKey, pszValue, pdwType, pvData, pcbData);
+    if (lRes == ERROR_SUCCESS)
+    {
+        NormalizeSearchboxTaskbarModeResult(pszValue, pdwType, pvData, pcbData);
+    }
+    return lRes;
+}
+
+static LSTATUS ep_taskbar_SHRegGetValueW(
+    HKEY    hkey,
+    LPCWSTR pszSubKey,
+    LPCWSTR pszValue,
+    DWORD   dwFlags,
+    DWORD*  pdwType,
+    void*   pvData,
+    DWORD*  pcbData
+)
+{
+    LSTATUS lRes = SHRegGetValueW(hkey, pszSubKey, pszValue, dwFlags, pdwType, pvData, pcbData);
+    if (lRes == ERROR_SUCCESS)
+    {
+        NormalizeSearchboxTaskbarModeResult(pszValue, pdwType, pvData, pcbData);
+    }
+    return lRes;
+}
+
 HMODULE PrepareAlternateTaskbarImplementation(symbols_addr* symbols_PTRS, BOOL* pbTaskbarLoadSuccess)
 {
     *pbTaskbarLoadSuccess = FALSE;
@@ -10840,6 +10952,13 @@ HMODULE PrepareAlternateTaskbarImplementation(symbols_addr* symbols_PTRS, BOOL* 
     {
         return NULL; // Prevent IAT hooks from being carried out
     }
+
+    // Translate new SearchboxTaskbarMode values for the taskbar DLL
+    // before it initializes and reads the setting.
+    VnPatchIAT(hMyTaskbar, "ADVAPI32.dll", "RegGetValueW", ep_taskbar_RegGetValueW);
+    VnPatchIAT(hMyTaskbar, "ADVAPI32.dll", "RegQueryValueExW", ep_taskbar_RegQueryValueExW);
+    VnPatchIAT(hMyTaskbar, "SHLWAPI.dll", "SHGetValueW", ep_taskbar_SHGetValueW);
+    VnPatchIAT(hMyTaskbar, "SHLWAPI.dll", "SHRegGetValueW", ep_taskbar_SHRegGetValueW);
 
     typedef DWORD (WINAPI *GetVersion_t)();
     GetVersion_t GetVersion = (GetVersion_t)GetProcAddress(hMyTaskbar, "GetVersion");
