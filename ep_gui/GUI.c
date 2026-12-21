@@ -3030,6 +3030,17 @@ static BOOL GUI_Build(HDC hDC, HWND hwnd, POINT pt)
                                 }
                                 if (!bInput && (!(bChoice || bChoiceLefted) || ((bChoice || bChoiceLefted) && val)))
                                 {
+                                    if (!wcscmp(name, L"SearchboxTaskbarMode"))
+                                    {
+                                        // Plan B: with the new WinUI 3 Search,
+                                        // switching the search button from EP
+                                        // Properties does not take effect; open
+                                        // the Windows Settings taskbar page so
+                                        // the user changes it there instead.
+                                        ShellExecuteW(NULL, L"open", L"ms-settings:taskbar", NULL, NULL, SW_SHOWNORMAL);
+                                    }
+                                    else
+                                    {
                                     GUI_RegSetValueExW(
                                         hKey,
                                         name,
@@ -3046,6 +3057,7 @@ static BOOL GUI_Build(HDC hDC, HWND hwnd, POINT pt)
                                         pt.y = 0;
                                         _this->bCalcExtent = TRUE;
                                         GUI_Build(0, hwnd, pt);
+                                    }
                                     }
                                 }
                             }
