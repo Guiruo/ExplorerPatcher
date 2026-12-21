@@ -13,6 +13,32 @@ BOOL g_darkModeEnabled = FALSE;
 DWORD dwTaskbarPosition = 3;
 DWORD GUI_TaskbarStyle = -1;
 
+// The WinUI 3 Search in newer Windows 11 builds renumbered
+// SearchboxTaskbarMode: 0 = hidden, 4 = search icon only,
+// 5 = search icon and label (no separate search box option anymore).
+// The settings pages only offer the old values (0 = hidden,
+// 1 = search icon, 2 = search box), so translate between the two
+// generations when reading/writing this value.
+#define GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON 4
+#define GUI_SEARCHBOX_TASKBAR_MODE_NEW_BOX 5
+static BOOL GUI_bSearchboxTaskbarModeIsNew = FALSE;
+
+static DWORD GUI_NormalizeSearchboxTaskbarMode(DWORD dwMode)
+{
+    switch (dwMode)
+    {
+    case GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON:
+        return 1; // New search icon only -> old search icon
+    case 3:
+    case GUI_SEARCHBOX_TASKBAR_MODE_NEW_BOX:
+        return 2; // Icon and label -> old search box
+    case 6:
+        return 2; // Defensive: unknown future mode, treat like icon and label
+    default:
+        return dwMode;
+    }
+}
+
 LSTATUS SetPolicy(HKEY hKey, LPCWSTR wszPolicyPath, LPCWSTR wszPolicyName, DWORD dwVal)
 {
     WCHAR wszPath[MAX_PATH];
@@ -235,6 +261,23 @@ LSTATUS GUI_Internal_RegSetValueExW(
                 RegSetValueExW(localHKey, L"ExcludeFromCPL", 0, REG_DWORD, &bExcluded, sizeof(DWORD));
                 RegCloseKey(localHKey);
             }
+        }
+        if (lpValueName && !wcscmp(lpValueName, L"SearchboxTaskbarMode")
+            && GUI_bSearchboxTaskbarModeIsNew
+            && dwType == REG_DWORD && lpData && cbData == sizeof(DWORD))
+        {
+            // Write the new-generation value so the Settings app and
+            // Explorer keep agreeing on the selected mode.
+            DWORD dwMode = *(const DWORD*)lpData;
+            if (dwMode == 1)
+            {
+                dwMode = GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON;
+            }
+            else if (dwMode == 2)
+            {
+                dwMode = GUI_SEARCHBOX_TASKBAR_MODE_NEW_BOX;
+            }
+            return RegSetValueExW(hKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
         }
         return RegSetValueExW(hKey, lpValueName, 0, dwType, lpData, cbData);
     }
@@ -548,7 +591,27 @@ LSTATUS GUI_Internal_RegQueryValueExW(
 {
     if (!lpValueName || wcsncmp(lpValueName, L"Virtualized_" _T(EP_CLSID), 50))
     {
-        return RegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+        LSTATUS lRes = RegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+        if (lRes == ERROR_SUCCESS
+            && lpValueName && !wcscmp(lpValueName, L"SearchboxTaskbarMode")
+            && lpData && lpcbData && *lpcbData >= sizeof(DWORD)
+            && (!lpType || *lpType == REG_DWORD))
+        {
+            DWORD dwMode = *(DWORD*)lpData;
+            if (dwMode >= GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON && dwMode <= 6)
+            {
+                GUI_bSearchboxTaskbarModeIsNew = TRUE;
+            }
+            else if (dwMode == 1 || dwMode == 2 || dwMode == 3)
+            {
+                GUI_bSearchboxTaskbarModeIsNew = FALSE;
+            }
+            // dwMode == 0 (hidden) exists in both generations; keep
+            // the previously seen generation so a later selection is
+            // still written in the same generation.
+            *(DWORD*)lpData = GUI_NormalizeSearchboxTaskbarMode(dwMode);
+        }
+        return lRes;
     }
     if (!wcscmp(lpValueName, L"Virtualized_" _T(EP_CLSID) L"_TaskbarPosition"))
     {
