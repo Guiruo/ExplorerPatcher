@@ -270,8 +270,22 @@ LSTATUS GUI_Internal_RegSetValueExW(
             // the flag may not have run (or may have seen "hidden",
             // which exists in both generations).
             BOOL bIsNew = GUI_bSearchboxTaskbarModeIsNew;
+            // Open the Search key explicitly with write access instead
+            // of trusting the framework's handle: the settings parser
+            // opens keys read-only while painting, and a handle opened
+            // that way makes the write below fail silently (the menu
+            // closes, nothing changes). KEY_WOW64_64KEY keeps the
+            // 64-bit view regardless of the host process.
+            HKEY hSearchKey = NULL;
+            RegOpenKeyExW(HKEY_CURRENT_USER,
+                L"Software\\Microsoft\\Windows\\CurrentVersion\\Search",
+                0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &hSearchKey);
+            if (!hSearchKey || hSearchKey == INVALID_HANDLE_VALUE)
+            {
+                hSearchKey = hKey;
+            }
             DWORD dwRawMode = 0, dwRawSize = sizeof(DWORD), dwRawType = 0;
-            if (hKey && RegQueryValueExW(hKey, lpValueName, NULL, &dwRawType, (LPBYTE)&dwRawMode, &dwRawSize) == ERROR_SUCCESS
+            if (hSearchKey && RegQueryValueExW(hSearchKey, lpValueName, NULL, &dwRawType, (LPBYTE)&dwRawMode, &dwRawSize) == ERROR_SUCCESS
                 && dwRawType == REG_DWORD && dwRawSize == sizeof(DWORD))
             {
                 if (dwRawMode >= GUI_SEARCHBOX_TASKBAR_MODE_NEW_ICON && dwRawMode <= 6)
@@ -303,15 +317,35 @@ LSTATUS GUI_Internal_RegSetValueExW(
             {
                 dwMode = GUI_SEARCHBOX_TASKBAR_MODE_NEW_BOX;
             }
-            LSTATUS lRes = RegSetValueExW(hKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
+            LSTATUS lRes = RegSetValueExW(hSearchKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
             if (lRes == ERROR_SUCCESS)
             {
+                // Verify the write stuck; rewrite once if something
+                // (e.g. Explorer's mode migration) reverted it.
+                DWORD dwCheck = 0, dwCheckSize = sizeof(DWORD);
+                if (RegQueryValueExW(hSearchKey, lpValueName, NULL, NULL, (LPBYTE)&dwCheck, &dwCheckSize) != ERROR_SUCCESS
+                    || dwCheck != dwMode)
+                {
+                    RegSetValueExW(hSearchKey, lpValueName, 0, dwType, (const BYTE*)&dwMode, sizeof(DWORD));
+                }
                 // The taskbar (stock or ep_taskbar) only re-reads this
-                // mode on a TraySettings setting-change broadcast, like
-                // the one the Settings app sends; writing the registry
-                // alone leaves the taskbar unchanged.
+                // mode on a TraySettings setting-change notification,
+                // like the one the Settings app sends; writing the
+                // registry alone leaves the taskbar unchanged. Notify
+                // the tray window directly as well as broadcasting, so
+                // a hung top-level window cannot eat the broadcast.
+                HWND hwndTray = FindWindowW(L"Shell_TrayWnd", NULL);
+                if (hwndTray)
+                {
+                    SendMessageTimeoutW(hwndTray, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
+                        SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1000, NULL);
+                }
                 SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"TraySettings",
                     SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG, 1000, NULL);
+            }
+            if (hSearchKey && hSearchKey != hKey)
+            {
+                RegCloseKey(hSearchKey);
             }
             return lRes;
         }
